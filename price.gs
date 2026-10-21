@@ -29,7 +29,11 @@ function fetchLatestPrices_(assets) {
  * Assumes symbols are already in valid Google Finance format.
  *
  * @param {Array<Object>} assets [{ symbol }]
- * @return {Object} symbol -> { name, price }
+ * @return {Object} symbol -> { name, price, prevClose, quoteDate }
+ *   prevClose: always 0 here; GOOGLEFINANCE "closeyest" is unreliable for HK
+ *   quoteDate: "yyyy-MM-dd" wall-clock date of the last trade, or "". Not
+ *     necessarily exchange-local (quoteDateIsLocal false), see
+ *     resolveSessionDateKey_.
  */
 function fetchFromGoogle_(assets) {
   const result = {};
@@ -63,6 +67,13 @@ function fetchFromGoogle_(assets) {
           `IFERROR(INDEX(GOOGLEFINANCE("${a.symbol}", "close", WORKDAY(TODAY()-1,-1)), 2, 2), "")` +
           `)`
         );
+
+      // Last trade time, for Positions' daily PnL. No IFERROR: it strips the
+      // datetime format (see fetchGoogleFinanceHistoryBatch_); an error just
+      // reads back as "#N/A".
+      tempSheet
+        .getRange(row, 3)
+        .setFormula(`=GOOGLEFINANCE("${a.symbol}", "tradetime")`);
     });
 
     // Wait for formulas to evaluate
@@ -70,8 +81,19 @@ function fetchFromGoogle_(assets) {
     Utilities.sleep(8000);
 
     const values = tempSheet
-      .getRange(1, 1, assets.length, 2)
+      .getRange(1, 1, assets.length, 3)
       .getValues();
+    // Read tradetime back as the wall-clock date shown in the cell: a Date
+    // in the temp spreadsheet's timezone, or a bare serial number if the
+    // datetime format was lost.
+    const tz = tempSs.getSpreadsheetTimeZone();
+    const wallDateKey = v => {
+      if (v instanceof Date) return Utilities.formatDate(v, tz, "yyyy-MM-dd");
+      if (typeof v === "number" && v > 0) {
+        return Utilities.formatDate(new Date(Math.round((v - 25569) * 86400000)), "UTC", "yyyy-MM-dd");
+      }
+      return "";
+    };
 
     values.forEach((row, idx) => {
       const name = row[0];
@@ -81,7 +103,10 @@ function fetchFromGoogle_(assets) {
       if (typeof price === "number" && price > 0) {
         result[symbol] = {
           name: name || "",
-          price: price
+          price: price,
+          prevClose: 0,
+          quoteDate: wallDateKey(row[2]),
+          quoteDateIsLocal: false
         };
       }
     });
@@ -163,7 +188,8 @@ function fetchGoogleFinanceHistoryBatch_(assets, startDateKey, endDateKey) {
 /**
  * Fetch latest prices and names for A-shares from Sina.
  * @param {Array<Object>} assets [{ symbol }]
- * @return {Object} symbol -> { name, price }
+ * @return {Object} symbol -> { name, price, prevClose, quoteDate,
+ *   quoteDateIsLocal }, see fetchFromGoogle_
  */
 function fetchFromSina_(assets) {
   const result = {};
@@ -211,8 +237,10 @@ function fetchFromSina_(assets) {
 
     if (fields.length < 4) return;
 
+    // Sina fields: 0 name, 2 previous close, 3 current price, 30 quote date.
     const name = fields[0];
     const price = parseFloat(fields[3]);
+    const prevClose = parseFloat(fields[2]);
 
     if (
       reverseMap[sinaSymbol] &&
@@ -222,7 +250,10 @@ function fetchFromSina_(assets) {
       const symbol = reverseMap[sinaSymbol];
       result[symbol] = {
         name: name,
-        price: price
+        price: price,
+        prevClose: prevClose > 0 ? prevClose : 0,
+        quoteDate: /^\d{4}-\d{2}-\d{2}$/.test(fields[30] || "") ? fields[30] : "",
+        quoteDateIsLocal: true
       };
     }
   });
@@ -270,6 +301,103 @@ function fetchSinaDailyHistory_(symbol, startDateKey, endDateKey) {
     if (row.day >= startDateKey && row.day <= endDateKey && close > 0) {
       result[row.day] = close;
     }
+  });
+  return result;
+}
+
+/**
+ * "HKG:0700" -> "hk00700" (Tencent quote code), or null for non-HK symbols.
+ */
+function convertToTencentHkSymbol_(symbol) {
+  const m = /^HKG:(\d{1,5})$/.exec(normalizeSymbol_(symbol));
+  return m ? "hk" + m[1].padStart(5, "0") : null;
+}
+
+/**
+ * Fetch latest HK prices from Tencent. Unlike GOOGLEFINANCE it keeps the
+ * 0.005 price steps (9.325, not 9.32) and reports the previous close and
+ * the exchange-local quote time.
+ *
+ * @param {Array<Object>} assets [{ symbol }] e.g. "HKG:6862"
+ * @return {Object} symbol -> { name, price, prevClose, quoteDate,
+ *   quoteDateIsLocal }, see fetchFromGoogle_
+ */
+function fetchFromTencentHk_(assets) {
+  const result = {};
+  const codes = {};
+  (assets || []).forEach(a => {
+    const code = convertToTencentHkSymbol_(a.symbol);
+    if (code) codes["r_" + code] = a.symbol;
+  });
+  if (Object.keys(codes).length === 0) return result;
+
+  let text;
+  try {
+    text = UrlFetchApp.fetch(`https://qt.gtimg.cn/q=${Object.keys(codes).join(",")}`, {
+      muteHttpExceptions: true
+    }).getContentText("GBK");
+  } catch (e) {
+    Logger.log(`Tencent HK quote fetch failed: ${e.message}`);
+    return result;
+  }
+
+  // v_r_hk06862="100~海底捞~06862~9.325~9.525~...~2026/10/21 16:08:26~...";
+  // Fields: 1 name, 3 last, 4 previous close, 30 quote time (HK time).
+  text.split(";").forEach(line => {
+    const match = line.match(/v_(r_hk\d{5})="(.*)"/);
+    if (!match || !codes[match[1]]) return;
+    const fields = match[2].split("~");
+    const price = parseFloat(fields[3]);
+    const prevClose = parseFloat(fields[4]);
+    const time = /^(\d{4})\/(\d{2})\/(\d{2})/.exec(fields[30] || "");
+    if (!(price > 0)) return;
+    result[codes[match[1]]] = {
+      name: fields[1] || "",
+      price: price,
+      prevClose: prevClose > 0 ? prevClose : 0,
+      quoteDate: time ? `${time[1]}-${time[2]}-${time[3]}` : "",
+      quoteDateIsLocal: true
+    };
+  });
+  return result;
+}
+
+/**
+ * Fetch unadjusted historical daily closes for one HK stock from Tencent's
+ * K-line service. Replaces GOOGLEFINANCE for HK, whose recent daily closes
+ * were sometimes wrong (06862 on 2026-10-20: 9.40 instead of 9.525).
+ *
+ * @param {string} symbol e.g. "HKG:6862"
+ * @param {string} startDateKey "yyyy-MM-dd"
+ * @param {string} endDateKey "yyyy-MM-dd"
+ * @return {Object} "yyyy-MM-dd" -> close
+ */
+function fetchTencentHkDailyHistory_(symbol, startDateKey, endDateKey) {
+  const code = convertToTencentHkSymbol_(symbol);
+  if (!code) throw new Error(`Cannot convert "${symbol}" to a Tencent HK symbol`);
+
+  // The 5th parameter caps the row count; calendar days is always enough.
+  const days = Math.round((new Date(endDateKey) - new Date(startDateKey)) / 86400000) + 1;
+  const url = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get" +
+    `?param=${code},day,${startDateKey},${endDateKey},${Math.max(days, 1)},`;
+  const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+  const text = response.getContentText();
+  let rows;
+  try {
+    // "day" is unadjusted; "qfqday" would only appear for adjusted requests.
+    rows = JSON.parse(text).data[code].day;
+  } catch (e) {
+    rows = null;
+  }
+  if (!Array.isArray(rows)) {
+    throw new Error(`Unexpected Tencent response (HTTP ${response.getResponseCode()}): ${text.slice(0, 200)}`);
+  }
+
+  // Rows: [date, open, close, high, low, volume].
+  const result = {};
+  rows.forEach(row => {
+    const close = parseFloat(row[2]);
+    if (row[0] >= startDateKey && row[0] <= endDateKey && close > 0) result[row[0]] = close;
   });
   return result;
 }

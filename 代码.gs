@@ -24,4 +24,6 @@ function runDailyPortfolioUpdate() {
   // and recomputes the affected CashLedger/NAV_Daily history on its own.
   const fxMap = getFxToCnyMap_(doc);
   syncCashAndNavHistory_(doc, fxMap);
+  // After the sync, which caches the closes this compares against.
+  fillPositionsDailyPnL_(doc, symbolInfoMap, fxMap);
 }

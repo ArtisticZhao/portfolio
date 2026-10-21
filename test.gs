@@ -167,6 +167,34 @@ function testFindFirstDirtyIndex_() {
   assertEqual_(findFirstDirtyIndex_(keys, [], sigs, "2026-10-13"), 0, "first run");
 }
 
+function testNavRowDirtyReason_() {
+  const sigs = { "2026-10-08": "1:aaaaaaaa" };
+  const row = { dateKey: "2026-10-08", quality: "", sig: "1:aaaaaaaa" };
+  assertEqual_(navRowDirtyReason_("2026-10-08", row, sigs, "2026-10-13"), "", "clean row kept");
+  assertEqual_(navRowDirtyReason_("2026-10-08", undefined, sigs, "2026-10-13"), "row missing", "missing");
+  assertEqual_(
+    navRowDirtyReason_("2026-10-08", Object.assign({}, row, { sig: "" }), sigs, "2026-10-13"),
+    'InputSig "" != "1:aaaaaaaa"',
+    "signature mismatch is spelled out"
+  );
+}
+
+/**
+ * 2026-10-19 (Mon) was an HK holiday: no close that day, but 10-20 has one.
+ */
+function testIsMarketClosedDay_() {
+  const latest = latestCloseDateKey_([
+    { "2026-10-16": 500, "2026-10-20": 510 },
+    { "2026-10-21": 0 }
+  ]);
+  assertEqual_(latest, "2026-10-20", "NO_DATA markers are not closes");
+  // Run on 10-21, settle cutoff 10-18.
+  assertEqual_(isMarketClosedDay_("2026-10-19", latest, "2026-10-18"), true, "later close proves holiday");
+  assertEqual_(isMarketClosedDay_("2026-10-20", "2026-10-16", "2026-10-18"), false, "latest close may be pending");
+  assertEqual_(isMarketClosedDay_("2026-10-15", "2026-10-14", "2026-10-18"), true, "old enough to give up");
+  assertEqual_(latestCloseDateKey_([{}]), "", "no closes");
+}
+
 /**
  * A trade back-filled on day 1 changes holdings, and so NAV, on every later
  * day as well.
@@ -250,4 +278,56 @@ function testComputeNavRowsAutoFunding_() {
 
   const tail = computeNavRows_(Object.assign({}, input, { dateKeys: keys.slice(2), prevDateKey: keys[1] }));
   assertAlmostEqual_(tail[0].externalFlow, 610, "mid-history start skips earlier flows");
+}
+
+function testPositionDailyPnL_() {
+  const r = computePositionDailyPnL_(100, 11, 10, 0.92, 0.9);
+  assertAlmostEqual_(r.pct, 0.1, "pct vs previous close");
+  assertAlmostEqual_(r.pnl, 100, "pnl in position currency");
+  assertAlmostEqual_(r.pnlCny, 1012 - 900, "CNY pnl includes the FX move");
+  assertEqual_(computePositionDailyPnL_(100, 11, 0, 1, 1), null, "no previous close");
+  assertEqual_(computePositionDailyPnL_(0, 11, 10, 1, 1), null, "closed position");
+
+  // Weekday during the session, after the close, and Saturday (Friday's quote).
+  assertEqual_(isQuoteLive_("CN", "2026-10-21", "2026-10-21", "10:30"), true, "CN in session");
+  assertEqual_(isQuoteLive_("CN", "2026-10-21", "2026-10-21", "15:00"), false, "CN closed");
+  assertEqual_(isQuoteLive_("HK", "2026-10-21", "2026-10-21", "16:05"), true, "HK closing auction");
+  assertEqual_(isQuoteLive_("US", "2026-10-23", "2026-10-24", "11:00"), false, "weekend shows Friday");
+}
+
+function testResolveSessionDateKey_() {
+  const r = (market, quote, isLocal, day, time) => resolveSessionDateKey_(market, quote, isLocal, day, time);
+  assertEqual_(r("CN", "2026-10-21", true, "2026-10-21", "08:00"), "2026-10-21", "Sina date used as is");
+  assertEqual_(r("HK", "", false, "2026-10-21", "10:00"), "2026-10-21", "HK in session");
+  assertEqual_(r("HK", "", false, "2026-10-21", "09:00"), "2026-10-20", "before the open");
+  assertEqual_(r("US", "", false, "2026-10-24", "12:00"), "2026-10-23", "Saturday -> Friday");
+  assertEqual_(r("US", "", false, "2026-10-26", "05:00"), "2026-10-23", "Monday pre-market -> Friday");
+  // tradetime in Beijing wall time runs ahead of New York: the clock wins.
+  assertEqual_(r("US", "2026-10-22", false, "2026-10-22", "05:00"), "2026-10-21", "Beijing tradetime");
+  // 2026-10-19 HK holiday: the last trade is from the Friday before.
+  assertEqual_(r("HK", "2026-10-16", false, "2026-10-19", "11:00"), "2026-10-16", "holiday");
+}
+
+/**
+ * Positions export of 2026-10-21: the HK/USD rows summed to -975.16 while
+ * NAV_Daily's TradingPnL was -389.79. Against PriceHistory's 10-20 closes
+ * and the FX NAV_Daily used for 10-20 they reconcile.
+ */
+function testPositionsDailyPnLMatchesNav_() {
+  const fxNow = { CNY: 1, HKD: 0.85105, USD: 6.678 };
+  const fxPrev = { CNY: 1, HKD: 0.8526217, USD: 6.6909 };
+  const rows = [
+    [2000, 9.32, 9.40, "HKD"], [1000, 18.5, 18.49, "HKD"], [5100, 2.23, 2.222, "CNY"],
+    [300, 26.79, 27.28, "CNY"], [1000, 9.12, 9.13, "HKD"], [23, 44.59, 45.1, "USD"],
+    [2000, 3.75, 3.74, "HKD"], [200, 26.9, 26.92, "HKD"], [1, 220.42, 216.47, "USD"]
+  ];
+  const total = rows.reduce((sum, [qty, price, prev, ccy]) =>
+    sum + computePositionDailyPnL_(qty, price, prev, fxNow[ccy], fxPrev[ccy]).pnlCny, 0);
+  if (Math.abs(total - -389.79) > 1) throw new Error(`sum ${total} != NAV -389.79`);
+}
+
+function testConvertToTencentHkSymbol_() {
+  assertEqual_(convertToTencentHkSymbol_("HKG:6862"), "hk06862", "4-digit code padded");
+  assertEqual_(convertToTencentHkSymbol_("hkg:0700"), "hk00700", "case-insensitive");
+  assertEqual_(convertToTencentHkSymbol_("NVDA"), null, "not HK");
 }

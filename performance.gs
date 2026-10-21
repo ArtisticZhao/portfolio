@@ -8,7 +8,7 @@ const PRICE_SETTLE_DAYS_ = 3;
 const HISTORY_LOOKBACK_DAYS_ = 10;
 // Mixed into every InputSig hash. Bump it when a change to the cash/NAV
 // rules means rows computed by older code must be recomputed.
-const NAV_CALC_VERSION_ = "auto-funding-1";
+const NAV_CALC_VERSION_ = "hk-tencent-1";
 
 /**
  * Ensure performance-related sheets exist with expected headers.
@@ -446,7 +446,8 @@ function addDaysToDateKey_(dateKey, days) {
 /**
  * Ensure FxHistory spans [startDateKey, endDateKey]: some cached date on or
  * before the start (lookups walk back) and one on or after the end.
- * Individual weekdays may be missing; no-ops once the span is cached.
+ * Individual weekdays may be missing; no-ops once the span is cached, and
+ * otherwise only fetches the uncached tail.
  */
 function ensureFxHistoryCached_(spreadsheet, startDateKey, endDateKey) {
   const sheet = spreadsheet.getSheetByName("FxHistory");
@@ -464,10 +465,18 @@ function ensureFxHistoryCached_(spreadsheet, startDateKey, endDateKey) {
     return;
   }
 
+  // Once the start is cached, only the tail is missing (usually just the
+  // latest day): fetch from shortly before the last cached date instead of
+  // re-downloading the whole history.
+  const headCovered = cachedKeys.length > 0 && cachedKeys[0] <= startDateKey;
+  const fetchStartKey = addDaysToDateKey_(
+    headCovered ? cachedKeys[cachedKeys.length - 1] : startDateKey,
+    -HISTORY_LOOKBACK_DAYS_
+  );
   const fetched = fetchGoogleFinanceHistoryBatch_([
     { symbol: "USD", googleSymbol: "CURRENCY:USDCNY" },
     { symbol: "HKD", googleSymbol: "CURRENCY:HKDCNY" }
-  ], addDaysToDateKey_(startDateKey, -HISTORY_LOOKBACK_DAYS_), endDateKey);
+  ], fetchStartKey, endDateKey);
 
   const usdMap = fetched.USD || {};
   const hkdMap = fetched.HKD || {};
@@ -486,23 +495,26 @@ function ensureFxHistoryCached_(spreadsheet, startDateKey, endDateKey) {
   if (lastRow > 1) sheet.getRange(2, 1, lastRow - 1, sheet.getLastColumn()).clearContent();
   if (rows.length > 0) sheet.getRange(2, 1, rows.length, 4).setValues(rows);
 
-  Logger.log(`FxHistory rebuilt: ${rows.length} rows.`);
+  Logger.log(`FxHistory updated from ${fetchStartKey}: ${rows.length} rows.`);
 }
 
 /**
  * Ensure PriceHistory has an entry (close or NO_DATA marker) for every
  * requested symbol/date. CN stocks -> Tushare daily, then Sina; CN
- * funds/ETFs -> Sina; HK and US -> one batched GOOGLEFINANCE historical
- * call. Only fetches what's missing; safe to call repeatedly.
+ * funds/ETFs -> Sina; HK -> Tencent; US -> one batched GOOGLEFINANCE
+ * historical call. Only fetches what's missing; safe to call repeatedly.
  *
  * @param {Object} neededBySymbol symbol -> [dateKey] the symbol was held on
- * @param {string} todayKey NO_DATA markers are only written for dates older
- *   than PRICE_SETTLE_DAYS_, so a close that is merely not published yet is
- *   retried on the next run instead of being recorded as a holiday.
+ * @param {string} todayKey a weekday without a close is recorded as NO_DATA
+ *   (market closed or suspended) as soon as the source has a later close
+ *   for that symbol, see isMarketClosedDay_. Otherwise it may simply not be
+ *   published yet, so it is only recorded once older than
+ *   PRICE_SETTLE_DAYS_ and retried on the next run until then.
  */
 function ensurePriceHistoryCached_(spreadsheet, neededBySymbol, todayKey) {
   const sheet = spreadsheet.getSheetByName("PriceHistory");
   if (!sheet) throw new Error('Sheet "PriceHistory" not found');
+  purgeGoogleHkPriceHistory_(sheet);
 
   const existing = loadPriceHistoryMap_(spreadsheet);
   const missingKeys = [];
@@ -524,6 +536,10 @@ function ensurePriceHistoryCached_(spreadsheet, neededBySymbol, todayKey) {
   const startDateKey = addDaysToDateKey_(missingKeys[0], -HISTORY_LOOKBACK_DAYS_);
   const endDateKey = missingKeys[missingKeys.length - 1];
   const weekdayKeys = enumerateWeekdayDateKeys_(startDateKey, endDateKey);
+  // Fetch through yesterday even if the missing range ends earlier: a close
+  // after a missing day is what proves the market was closed that day.
+  const yesterdayKey = addDaysToDateKey_(todayKey, -1);
+  const fetchEndKey = yesterdayKey > endDateKey ? yesterdayKey : endDateKey;
   const settleCutoffKey = addDaysToDateKey_(todayKey, -PRICE_SETTLE_DAYS_);
 
   const perSymbolResult = {};
@@ -538,7 +554,7 @@ function ensurePriceHistoryCached_(spreadsheet, neededBySymbol, todayKey) {
       // straight to Sina; stocks fall back to it when Tushare has nothing.
       if (!isCnFundOrEtfSymbol_(symbol)) {
         try {
-          fetchedMap = fetchTushareDaily_(symbolToTsCode_(symbol), startDateKey, endDateKey);
+          fetchedMap = fetchTushareDaily_(symbolToTsCode_(symbol), startDateKey, fetchEndKey);
           if (Object.keys(fetchedMap).length > 0) perSymbolResult[symbol] = { map: fetchedMap, source: "Tushare" };
         } catch (e) {
           Logger.log(`Tushare daily failed for ${symbol}: ${e.message}`);
@@ -546,7 +562,7 @@ function ensurePriceHistoryCached_(spreadsheet, neededBySymbol, todayKey) {
       }
       if (!perSymbolResult[symbol]) {
         try {
-          fetchedMap = fetchSinaDailyHistory_(symbol, startDateKey, endDateKey);
+          fetchedMap = fetchSinaDailyHistory_(symbol, startDateKey, fetchEndKey);
         } catch (e) {
           Logger.log(`Sina history failed for ${symbol}: ${e.message}`);
           fetchedMap = {};
@@ -556,8 +572,19 @@ function ensurePriceHistoryCached_(spreadsheet, neededBySymbol, todayKey) {
       }
     }
 
-    // HK and US go to GOOGLEFINANCE (Tushare hk_daily is limited to one
-    // call per minute on this account, so it is not used).
+    // HK -> Tencent. No GOOGLEFINANCE fallback: its recent HK closes were
+    // sometimes wrong, and an empty result is retried on the next run.
+    // (Tushare hk_daily is limited to one call per minute on this account.)
+    if (market === "HK") {
+      try {
+        fetchedMap = fetchTencentHkDailyHistory_(symbol, startDateKey, fetchEndKey);
+      } catch (e) {
+        Logger.log(`Tencent history failed for ${symbol}: ${e.message}`);
+        fetchedMap = {};
+      }
+      perSymbolResult[symbol] = { map: fetchedMap, source: "Tencent" };
+    }
+
     if (!perSymbolResult[symbol]) googleFallbackSymbols.push(symbol);
   });
 
@@ -565,7 +592,7 @@ function ensurePriceHistoryCached_(spreadsheet, neededBySymbol, todayKey) {
     const googleResults = fetchGoogleFinanceHistoryBatch_(
       googleFallbackSymbols.map(s => ({ symbol: s })),
       startDateKey,
-      endDateKey
+      fetchEndKey
     );
     googleFallbackSymbols.forEach(symbol => {
       perSymbolResult[symbol] = { map: googleResults[symbol] || {}, source: "GoogleFinance" };
@@ -583,14 +610,15 @@ function ensurePriceHistoryCached_(spreadsheet, neededBySymbol, todayKey) {
     // An empty result means the source failed, not that every day was a
     // holiday: write nothing so the next run retries.
     if (Object.keys(fetchedMap).length === 0) {
-      Logger.log(`No historical prices returned for ${symbol} (${startDateKey}..${endDateKey}).`);
+      Logger.log(`No historical prices returned for ${symbol} (${startDateKey}..${fetchEndKey}).`);
       return;
     }
 
+    const latestCloseKey = latestCloseDateKey_([fetchedMap, already]);
     weekdayKeys.forEach(key => {
       if (already[key] !== undefined) return;
       const price = fetchedMap[key];
-      if (!price && key > settleCutoffKey) return;
+      if (!price && !isMarketClosedDay_(key, latestCloseKey, settleCutoffKey)) return;
       rowsToAppend.push([
         new Date(key + "T00:00:00"),
         symbol,
@@ -609,6 +637,60 @@ function ensurePriceHistoryCached_(spreadsheet, neededBySymbol, todayKey) {
     sheet.getRange(lastRow + 1, 1, rowsToAppend.length, 6).setValues(rowsToAppend);
     Logger.log(`PriceHistory appended ${rowsToAppend.length} rows.`);
   }
+}
+
+/**
+ * Latest date with a positive close across the given { dateKey: close } maps.
+ * @return {string} dateKey, or "" when there is none
+ */
+function latestCloseDateKey_(maps) {
+  let latest = "";
+  maps.forEach(map => {
+    Object.keys(map).forEach(key => {
+      if (map[key] > 0 && key > latest) latest = key;
+    });
+  });
+  return latest;
+}
+
+/**
+ * Whether a weekday the source returned no close for can be recorded as
+ * NO_DATA. Sources publish closes in date order, so a close dated after it
+ * means the market was closed (holiday) or the symbol suspended that day.
+ * Without one, the close may just not be published yet: only give up once
+ * the day is past the settle cutoff.
+ */
+function isMarketClosedDay_(dateKey, latestCloseKey, settleCutoffKey) {
+  return latestCloseKey > dateKey || dateKey <= settleCutoffKey;
+}
+
+/**
+ * Drop HK closes cached from GOOGLEFINANCE so they are re-fetched from
+ * Tencent (see fetchTencentHkDailyHistory_). NO_DATA rows are kept: they
+ * matched Tencent's trading days. A no-op once no such rows remain; the
+ * NAV_CALC_VERSION_ bump that came with it recomputes NAV_Daily.
+ */
+function purgeGoogleHkPriceHistory_(sheet) {
+  const values = sheet.getDataRange().getValues();
+  if (values.length < 2) return;
+  const header = values[0];
+  const iMarket = header.indexOf("Market");
+  const iSource = header.indexOf("Source");
+  if (iMarket < 0 || iSource < 0) return;
+
+  const isStale = row => row[iMarket] === "HK" && row[iSource] === "GoogleFinance";
+  const kept = values.slice(1).filter(row => !isStale(row));
+  const removed = values.length - 1 - kept.length;
+  if (removed === 0) return;
+
+  sheet.getRange(2, 1, values.length - 1, header.length).clearContent();
+  if (kept.length > 0) {
+    const iSymbol = header.indexOf("Symbol");
+    // Keep Symbol as text, otherwise Sheets turns "002317" into 2317.
+    if (iSymbol >= 0) sheet.getRange(2, iSymbol + 1, kept.length, 1).setNumberFormat("@");
+    sheet.getRange(2, 1, kept.length, header.length).setValues(kept);
+  }
+  Logger.log(`PriceHistory: removed ${removed} HK rows from GOOGLEFINANCE, re-fetching from Tencent.`);
 }
 
 function isWeekdayDateKey_(dateKey) {
@@ -697,17 +779,26 @@ function buildDailyInputSignatures_(tradeValues) {
  */
 function findFirstDirtyIndex_(weekdayKeys, navRows, signatures, todayKey) {
   for (let i = 0; i < weekdayKeys.length; i++) {
-    const key = weekdayKeys[i];
-    const nav = navRows[i];
-    // Missing row, gap, duplicate or out-of-order date.
-    if (!nav || nav.dateKey !== key) return i;
-    // Today is always re-priced with live quotes.
-    if (key >= todayKey) return i;
-    // Snapshot taken with live/incomplete prices: finalize with the close.
-    if (nav.quality === NAV_QUALITY_LIVE_ || nav.quality === NAV_QUALITY_PENDING_) return i;
-    if (nav.sig !== (signatures[key] || "")) return i;
+    if (navRowDirtyReason_(weekdayKeys[i], navRows[i], signatures, todayKey)) return i;
   }
   return navRows.length > weekdayKeys.length ? weekdayKeys.length : -1;
+}
+
+/**
+ * Why the NAV row expected for dateKey must be recomputed.
+ * @return {string} reason for the log, or "" when the row can be kept
+ */
+function navRowDirtyReason_(dateKey, nav, signatures, todayKey) {
+  // Missing row, gap, duplicate or out-of-order date.
+  if (!nav) return "row missing";
+  if (nav.dateKey !== dateKey) return `found row dated ${nav.dateKey}`;
+  // Today is always re-priced with live quotes.
+  if (dateKey >= todayKey) return "today";
+  // Snapshot taken with live/incomplete prices: finalize with the close.
+  if (nav.quality === NAV_QUALITY_LIVE_ || nav.quality === NAV_QUALITY_PENDING_) return nav.quality;
+  const expected = signatures[dateKey] || "";
+  if (nav.sig !== expected) return `InputSig "${nav.sig}" != "${expected}"`;
+  return "";
 }
 
 /**
@@ -851,7 +942,8 @@ function syncCashAndNavHistory_(spreadsheet, fxMap) {
   const dirtyKeys = weekdayKeys.slice(firstDirty);
   const pastDirtyKeys = dirtyKeys.filter(k => k < todayKey);
   Logger.log(dirtyKeys.length > 0
-    ? `Recomputing NAV_Daily from ${dirtyKeys[0]} (${dirtyKeys.length} rows).`
+    ? `Recomputing NAV_Daily from ${dirtyKeys[0]} (${dirtyKeys.length} rows): ` +
+      navRowDirtyReason_(dirtyKeys[0], nav.rows[firstDirty], signatures, todayKey) + "."
     : "Trimming extra NAV_Daily rows.");
 
   const pastWeekdayKeys = weekdayKeys.filter(k => k < todayKey);
@@ -989,7 +1081,11 @@ function writeNavRows_(navSheet, keptValues, rows) {
     ];
   }));
 
-  navSheet.getRange(2, 9, all.length, 2).setValues(all.map(v => v.slice(5, 7)));
+  // Plain text, so Sheets never reinterprets an InputSig such as
+  // "1:20261021" as a time and breaks the comparison on the next run.
+  const tagRange = navSheet.getRange(2, 9, all.length, 2);
+  tagRange.setNumberFormat("@");
+  tagRange.setValues(all.map(v => v.slice(5, 7).map(x => String(x === null || x === undefined ? "" : x))));
 }
 
 function getTodayDateOnly_(spreadsheet) {
