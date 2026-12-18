@@ -4,7 +4,9 @@
  * @return {Spreadsheet}
  */
 function getSpreadsheet_() {
-  return SpreadsheetApp.getActiveSpreadsheet();
+  const active = SpreadsheetApp.getActiveSpreadsheet();
+  if (active && active.getId() === PV2_ID_) throw new Error('V2 禁止调用旧版流程');
+  return active;
 }
 
 const TRADE_FEE_RULES_ = {

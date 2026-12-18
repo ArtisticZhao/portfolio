@@ -3,6 +3,11 @@
 // =================================================================
 
 function onOpen() {
+  if (SpreadsheetApp.getActiveSpreadsheet().getId() === PV2_ID_) {
+    SpreadsheetApp.getUi().createMenu('Portfolio V2')
+      .addItem('检查表格结构及账户', 'checkPortfolioV2').addToUi();
+    return;
+  }
   SpreadsheetApp.getUi()
       .createMenu('投资工具')
       .addItem('【一键执行】每日更新全流程', 'runDailyPortfolioUpdate')
