@@ -15,3 +15,14 @@ pv2History_(assets, start, end) 接收 Assets 表字段组成的对象列表，�
 ## 本地验证
 
 在仓库根目录运行 node tests/portfolioV2.cjs。测试模拟外部接口，无须授权。尚未执行 Google 端部署、在线行情验证、交割单导入和账务发布。
+
+## 交易和持仓试算
+
+同步本分支全部根目录 gs 文件（包括 ledgerV2.gs）后刷新表格。菜单“运行离线自检”使用内存样例，无需配置账户。“试算交易与持仓（只读）”读取四张 V2 表，仅弹窗展示前 15 项持仓，不发布数据。
+
+- Accounts 按资金账户设置唯一文本 AccountID 和 CashMode。EXCLUDED 排除日常银行卡余额。TRACKED 必须从完整期初入金开始，不支持透支。
+- Assets 至少提供唯一 AssetID 和 Currency。Transactions 使用相同编号，不依据币种猜测账户。
+- 每笔交易提供唯一 TransactionID、TradeDate、AccountID、AssetID、Type、Currency。日期为表格日期或 yyyy-MM-dd。同日按源表行序处理。状态为空、ACTIVE、CONFIRMED 或 FINAL 才可试算。SourceRecordID 按账户、来源及文件联合查重。
+- BUY、SELL、MATURITY 填正 Quantity 和 GrossAmount，毛额空时按数量乘 UnitPrice。Fee、Tax、OtherCost 均为正数。DIVIDEND、INTEREST、REINVEST 使用毛额或 Income，再投还需要正份额。独立 FEE、TAX 用 GrossAmount，避免重复扣费。DEPOSIT、WITHDRAWAL 不填资产，金额为实际正金额。
+- 非人民币需要 FX_Rates 的原币兑 CNY 有效记录。只取交易日或更早的汇率。已存的派生列不作为计算输入。
+- 目前不处理 SPLIT、TRANSFER、FX 及部分未确认记录，遇到这些记录会停止试算。此入口不解析原始账单、不写回表格、不触发真实行情请求。

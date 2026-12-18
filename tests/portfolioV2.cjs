@@ -65,3 +65,41 @@ batches = [];
 run(Array.from({length:15},(_,i)=>({...assets[2],AssetID:'A'+i,Symbol:'A'+i})));
 assert.deepEqual(batches,[13,3]);
 console.log('V2 checks, legacy isolation, price and FX adapters passed');
+
+let alert;
+ctx.SpreadsheetApp.getUi = () => ({alert: text => {alert = text;}});
+assert.equal(ctx.selfTestPortfolioV2(),true);
+assert.match(alert,/自检通过/);
+const ledger = ctx.pv2Ledger_;
+const acc = [{AccountID:'A',CashMode:'EXCLUDED'}];
+const assets2 = [{AssetID:'ETF',Currency:'HKD'}];
+const buy = {TradeDate:'2025-03-04',TransactionID:'1',AccountID:'A',AssetID:'ETF',
+  Currency:'HKD',Type:'BUY',Quantity:2,UnitPrice:5,Fee:1,row:2,SourceRecordID:'R'};
+const rate = {Date:'2025-03-03',FromCurrency:'HKD',ToCurrency:'CNY',Rate:0.9};
+const future = {...rate,Date:'2025-03-05',Rate:1.1};
+const calc = (rows,rates=[rate,future]) => ledger(acc,assets2,rows,rates);
+const sell = {...buy,TransactionID:'2',SourceRecordID:'S',Type:'SELL',UnitPrice:7,row:3};
+const reopened = {...buy,TransactionID:'3',SourceRecordID:'B',UnitPrice:10,row:4};
+const result = calc([sell,reopened,buy]);
+assert.equal(result.events[0].ExternalFlowCNY,9.9);
+assert.equal(result.events[1].ExternalFlow,-13);
+assert.equal(result.positions[0].RealizedPnL,2);
+assert.equal(result.positions[0].AvgCost,10.5);
+assert.throws(()=>calc([buy],[future]),/汇率/);
+assert.throws(()=>calc([buy,buy]),/TransactionID/);
+assert.throws(()=>calc([buy,{...sell,SourceRecordID:'R'}]),/重复来源/);
+assert.throws(()=>calc([sell]),/卖出超过/);
+assert.throws(()=>calc([{...buy,AccountID:'ZZ'}]),/账户未知/);
+assert.throws(()=>calc([{...buy,Type:'SPLIT'}]),/尚不支持/);
+assert.throws(()=>calc([{...buy,Type:'DEPOSIT',AssetID:''}]),/独立现金/);
+assert.throws(()=>ledger([{...acc[0],CashMode:'TRACKED'}],assets2,[buy],[rate]),/余额不足/);
+console.log('V2 ledger, currency cutoffs and rejection cases passed');
+tabs.push({getName:()=> 'Config',getMaxColumns:()=>26,getRange:()=>({getValues:()=>[headers.Config.split(' ')]})});
+const fixture = {Accounts:acc,Assets:assets2,Transactions:[buy],FX_Rates:[rate]};
+active = {getId:()=>id,getSheets:()=>tabs,getSheetByName:name=>({
+  getLastRow:()=>fixture[name].length+1,
+  getRange:()=>({getValues:()=>fixture[name].map(item=>headers[name].split(' ').map(k=>item[k]??''))})
+})};
+ctx.previewPortfolioV2();
+assert.match(alert,/9.90 CNY/);
+assert.match(alert,/5.500000 HKD/);
