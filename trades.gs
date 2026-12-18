@@ -1,14 +1,3 @@
-/**
- * Get the active spreadsheet.
- * This is the default entry point for all portfolio-related functions.
- * @return {Spreadsheet}
- */
-function getSpreadsheet_() {
-  const active = SpreadsheetApp.getActiveSpreadsheet();
-  if (active && active.getId() === PV2_ID_) throw new Error('V2 禁止调用旧版流程');
-  return active;
-}
-
 const TRADE_FEE_RULES_ = {
   CN_COMMISSION_RATE: 0.00025,
   CN_MIN_FEE: 5,

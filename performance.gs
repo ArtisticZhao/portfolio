@@ -1125,11 +1125,3 @@ function setupPnLViewFormula_(spreadsheet) {
 
   sheet.getRange(2, 1, rows.length, 3).setValues(rows);
 }
-
-/**
- * One-click setup for initial sheet creation.
- */
-function setupPerformanceView() {
-  const ss = getSpreadsheet_();
-  ensurePerformanceSheets_(ss);
-}
