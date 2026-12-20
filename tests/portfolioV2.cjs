@@ -17,7 +17,7 @@ const tabs = ['Dashboard','Holdings','Performance','Allocation',...Object.keys(h
 let active = {getId: () => id, getSheets: () => tabs};
 let menu;
 ctx.SpreadsheetApp = {getActiveSpreadsheet: () => active,
-  getUi: () => ({createMenu(name) {menu = name; return this}, addItem(){return this}, addToUi(){}})};
+  getUi: () => ({createMenu(name) {menu = name; return this}, addItem(){return this}, addSeparator(){return this}, addToUi(){}})};
 ctx.onOpen();
 assert.equal(menu,'Portfolio V2');
 assert.equal(ctx.runDailyPortfolioUpdate, undefined);

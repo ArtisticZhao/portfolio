@@ -100,6 +100,7 @@ function pv2Ledger_(accounts, assets, trades, rates) {
       const balance = (cash.get(key) || 0) + e.NetCashFlow;
       requireValue(balance >= -1e-8, '独立账户余额不足，请核对期初入金，行 ' + e.row);
       cash.set(key,balance);
+      e.balance = balance;
     }
     if (!e.AssetID) continue;
     const key = JSON.stringify([e.AccountID,e.AssetID]);
@@ -118,6 +119,7 @@ function pv2Ledger_(accounts, assets, trades, rates) {
     if (Math.abs(p.Quantity) < 1e-8) p.Quantity = p.TotalCost = 0;
     p.AvgCost = p.Quantity ? p.TotalCost / p.Quantity : 0;
     positions.set(key,p);
+    e.position = {...p};
   }
   return {events, positions:[...positions.values()], cash};
 }
@@ -161,6 +163,13 @@ function selfTestPortfolioV2() {
       result.cash.get(JSON.stringify(['B','CNY'])) !== 215 || flow !== 288) {
     throw new Error('试算结果不符');
   }
-  SpreadsheetApp.getUi().alert('自检通过。两种现金模式、移动平均成本、部分卖出、分红、再投和到期均符合预期。未读写业务数据。');
+  const daily = pv2Daily_({Accounts:accounts,Assets:assets,Transactions:rows,Config:[],FX_Rates:[],
+    Prices:[{Date:'2025-01-02',AssetID:'X',Price:12,Currency:'CNY'}]},'2025-01-03');
+  if (daily.NAV_Daily.length!==2 || daily.NAV_Daily[1][5]!==347 ||
+      daily.NAV_Daily[1][11]!==59 || daily.CashLedger.length!==3 ||
+      daily.PnL_Daily.some(row=>row.some(v=>typeof v==='number' && !Number.isFinite(v)))) {
+    throw new Error('每日资产与现金自检失败');
+  }
+  SpreadsheetApp.getUi().alert('自检通过。两种现金模式、移动平均成本、分红再投及每日盈亏核对通过。未读写业务数据。');
   return true;
 }
