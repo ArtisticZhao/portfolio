@@ -99,3 +99,16 @@ assert.equal(triggers.length,1);
 ctx.disableV2Daily();
 assert.equal(triggers.length,0);
 console.log('Input changes, failed refresh, cache rebuild and trigger controls passed');
+
+function valueWarnings(expected,tolerance) {
+  const audit={Checks:[],Positions:[],NAV_Daily:out.NAV_Daily,
+    events:[{AccountID:'A',AssetID:'S',day:day(1),QuantityChange:250765.09000000005}]};
+  ctx.pv2Audit_({Config:[{Key:'Tolerance',Value:tolerance}],
+    Statements:[{AccountID:'A',AssetID:'S',StatementDate:day(1),MarketValue:expected,NAV:1}]},
+    audit,day(1),[]);
+  return audit.Checks.length;
+}
+assert.equal(valueWarnings(250765.08,0.01),0);
+assert.equal(valueWarnings(250765.10,0.01),0);
+assert.equal(valueWarnings(250765.0799,0.01),1);
+assert.equal(valueWarnings(250765.08,0),1);

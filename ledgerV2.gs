@@ -137,7 +137,7 @@ function previewPortfolioV2() {
     const result = pv2Ledger_(rows('Accounts'),rows('Assets'),trades,rows('FX_Rates'));
     const flow = result.events.reduce((sum,e) => sum + e.ExternalFlowCNY,0);
     const lines = result.positions.filter(p => p.Quantity > 0).map(p =>
-      p.AccountID + ' / ' + p.AssetID + ' · ' + p.Quantity + ' 份 · 均价 ' + p.AvgCost.toFixed(6) + ' ' + p.Currency);
+      p.AccountID + ' / ' + p.AssetID + ' · ' + Number(p.Quantity.toFixed(8)) + ' 份 · 均价 ' + p.AvgCost.toFixed(6) + ' ' + p.Currency);
     ui.alert('试算完成，未写入表格。交易 ' + trades.length + ' 笔，持仓 ' + lines.length +
       ' 项，净外部流入 ' + flow.toFixed(2) + ' CNY\n' + lines.slice(0,15).join('\n'));
   } catch (error) { ui.alert('试算停止：' + error.message); }

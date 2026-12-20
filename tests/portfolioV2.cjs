@@ -103,3 +103,9 @@ active = {getId:()=>id,getSheets:()=>tabs,getSheetByName:name=>({
 ctx.previewPortfolioV2();
 assert.match(alert,/9.90 CNY/);
 assert.match(alert,/5.500000 HKD/);
+fixture.Transactions=[{...buy,Quantity:450754.83999999997}];
+ctx.previewPortfolioV2();
+assert.match(alert,/450754\.84 份/);
+fixture.Transactions=[{...buy,Quantity:1.12345678}];
+ctx.previewPortfolioV2();
+assert.match(alert,/1\.12345678 份/);

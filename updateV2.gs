@@ -109,7 +109,9 @@ function pv2Audit_(data,out,today,missing) {
     warn('STALE_PRICE',p[1],p[2],'','','估值超过配置时限');
   if (out.NAV_Daily[out.NAV_Daily.length-1][15].includes('STALE_FX'))
     warn('STALE_FX','','','','','汇率超过配置时限');
-  const tolerance=Number(data.Config.find(r=>r.Key==='Tolerance')?.Value||0.01);
+  const configured=data.Config.find(r=>r.Key==='Tolerance')?.Value;
+  const tolerance=Number(configured==null || configured==='' ? 0.01 : configured);
+  if (!Number.isFinite(tolerance) || tolerance<0) throw new Error('无效的对账容差');
   for (const s of data.Statements) {
     const day=pv2Day_(s.StatementDate);
     if (day>today || s.Status==='MISSING') continue;
@@ -119,7 +121,8 @@ function pv2Audit_(data,out,today,missing) {
       warn('QUANTITY',s.AccountID,s.AssetID,s.Quantity,quantity,day+' 账单份额不符');
     if (Number.isFinite(s.MarketValue) && s.NAV>0) {
       const expected=s.MarketValue+(s.Adjustment||0);
-      if (Math.abs(quantity*s.NAV-expected)>tolerance)
+      // Ignore binary floating-point noise only in the comparison, never in the ledger.
+      if (Number(Math.abs(quantity*s.NAV-expected).toFixed(8))>tolerance)
         warn('VALUE',s.AccountID,s.AssetID,expected,quantity*s.NAV,day+' 账单市值不符');
     }
   }
