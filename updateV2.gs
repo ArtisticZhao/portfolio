@@ -80,7 +80,9 @@ function pv2Market_(data,today,fetchRemote) {
   }
   const observations=new Map();
   for (const s of data.Statements) {
-    if (!used.has(s.AssetID) || s.Status==='MISSING' || !s.Quantity && !s.NAV) continue;
+    // Empty statement lines may carry indicative, non-unit figures before purchase.
+    // Keep them for balance reconciliation only, never as valuation observations.
+    if (!used.has(s.AssetID) || s.Status==='MISSING' || !(s.Quantity>0)) continue;
     const d=pv2Day_(s.ValuationDate||s.StatementDate);
     if (d>today || pv2Day_(s.StatementDate)>today) continue;
     const value=s.NAV || (s.Quantity>0 && s.MarketValue/s.Quantity);

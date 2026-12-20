@@ -112,3 +112,17 @@ assert.equal(valueWarnings(250765.08,0.01),0);
 assert.equal(valueWarnings(250765.10,0.01),0);
 assert.equal(valueWarnings(250765.0799,0.01),1);
 assert.equal(valueWarnings(250765.08,0),1);
+
+// A zero-balance statement with an indicative figure must not reprice a later purchase.
+const preBuy={...wm,Prices:[{Date:'2024-12-30',AssetID:'W',Currency:'CNY',Price:0.506,Source:'Statement'}],
+  Statements:[{AssetID:'W',AccountID:'B',StatementDate:'2024-12-31',ValuationDate:'2024-12-30',
+    Currency:'CNY',NAV:0.506,Quantity:0,MarketValue:0},...wm.Statements]};
+ctx.pv2Market_(preBuy,day(3),false);
+assert.equal(preBuy.Prices.length,1);
+const corrected=ctx.pv2Daily_(preBuy,day(3));
+assert.equal(corrected.NAV_Daily[0][5],500);
+assert.equal(corrected.NAV_Daily[0][14],0);
+assert.equal(corrected.NAV_Daily[0][15],'ESTIMATED');
+assert.equal(corrected.NAV_Daily[1][5],520);
+assert.equal(corrected.NAV_Daily[2][11],20);
+console.log('Pre-purchase statement and stale cache regression passed');
